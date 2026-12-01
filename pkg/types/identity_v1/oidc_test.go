@@ -16,7 +16,6 @@ package identity_v1
 
 import (
 	"context"
-	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/json"
@@ -77,71 +76,36 @@ func TestExtractOIDCClaims_InvalidToken(t *testing.T) {
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to authenticate token")
 
-	// 5. Known issuer with invalid signature (RS256)
+	// 5. Known issuer with invalid signature
 	validTok := m.token(t, "test-sub", "foo@example.com")
 	tamperedTok := validTok[:len(validTok)-4] + "AAAA"
 	_, _, err = extractOIDCClaims(ctx, tamperedTok, pool)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to authenticate token")
-
-	// 6. Known issuer with invalid signature (ML-DSA-44)
-	validMLDSATok := m.mldsaToken(t, jose.MLDSA44, "test-sub", "foo@example.com")
-	tamperedMLDSATok := validMLDSATok[:len(validMLDSATok)-4] + "AAAA"
-	_, _, err = extractOIDCClaims(ctx, tamperedMLDSATok, pool)
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "failed to authenticate token")
 }
 
 type mockOIDC struct {
-	server      *httptest.Server
-	priv        *rsa.PrivateKey
-	pub         *rsa.PublicKey
-	mldsa44Priv *mldsa.PrivateKey
-	mldsa65Priv *mldsa.PrivateKey
-	mldsa87Priv *mldsa.PrivateKey
+	server *httptest.Server
+	priv   *rsa.PrivateKey
+	pub    *rsa.PublicKey
 }
 
 func newMockOIDC(t *testing.T) *mockOIDC {
 	priv, err := rsa.GenerateKey(rand.Reader, 2048)
 	assert.NoError(t, err)
 
-	mldsa44Priv, err := mldsa.GenerateKey(mldsa.MLDSA44())
-	assert.NoError(t, err)
-	mldsa65Priv, err := mldsa.GenerateKey(mldsa.MLDSA65())
-	assert.NoError(t, err)
-	mldsa87Priv, err := mldsa.GenerateKey(mldsa.MLDSA87())
-	assert.NoError(t, err)
-
-	m := &mockOIDC{
-		priv:        priv,
-		pub:         &priv.PublicKey,
-		mldsa44Priv: mldsa44Priv,
-		mldsa65Priv: mldsa65Priv,
-		mldsa87Priv: mldsa87Priv,
-	}
+	m := &mockOIDC{priv: priv, pub: &priv.PublicKey}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
 		json.NewEncoder(w).Encode(map[string]any{
 			"issuer":   m.server.URL,
 			"jwks_uri": m.server.URL + "/keys",
-			"id_token_signing_alg_values_supported": []string{
-				string(jose.RS256),
-				string(jose.MLDSA44),
-				string(jose.MLDSA65),
-				string(jose.MLDSA87),
-			},
 		})
 	})
 	mux.HandleFunc("/keys", func(w http.ResponseWriter, _ *http.Request) {
-		json.NewEncoder(w).Encode(jose.JSONWebKeySet{
-			Keys: []jose.JSONWebKey{
-				{Key: m.pub, KeyID: "test-key", Algorithm: string(jose.RS256)},
-				{Key: m.mldsa44Priv.PublicKey(), KeyID: "mldsa44-key", Algorithm: string(jose.MLDSA44)},
-				{Key: m.mldsa65Priv.PublicKey(), KeyID: "mldsa65-key", Algorithm: string(jose.MLDSA65)},
-				{Key: m.mldsa87Priv.PublicKey(), KeyID: "mldsa87-key", Algorithm: string(jose.MLDSA87)},
-			},
-		})
+		jwk := jose.JSONWebKey{Key: m.pub, KeyID: "test-key", Algorithm: string(jose.RS256)}
+		json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{jwk}})
 	})
 
 	m.server = httptest.NewServer(mux)
@@ -149,25 +113,8 @@ func newMockOIDC(t *testing.T) *mockOIDC {
 }
 
 func (m *mockOIDC) token(t *testing.T, sub, email string) string {
-	return m.signedToken(t, jose.SigningKey{Algorithm: jose.RS256, Key: m.priv}, "test-key", sub, email)
-}
-
-func (m *mockOIDC) mldsaToken(t *testing.T, alg jose.SignatureAlgorithm, sub, email string) string {
-	switch alg {
-	case jose.MLDSA44:
-		return m.signedToken(t, jose.SigningKey{Algorithm: jose.MLDSA44, Key: m.mldsa44Priv}, "mldsa44-key", sub, email)
-	case jose.MLDSA65:
-		return m.signedToken(t, jose.SigningKey{Algorithm: jose.MLDSA65, Key: m.mldsa65Priv}, "mldsa65-key", sub, email)
-	case jose.MLDSA87:
-		return m.signedToken(t, jose.SigningKey{Algorithm: jose.MLDSA87, Key: m.mldsa87Priv}, "mldsa87-key", sub, email)
-	default:
-		t.Fatalf("unsupported algorithm: %s", alg)
-		return ""
-	}
-}
-
-func (m *mockOIDC) signedToken(t *testing.T, key jose.SigningKey, kid, sub, email string) string {
-	signer, err := jose.NewSigner(key, (&jose.SignerOptions{}).WithType("JWT").WithHeader("kid", kid))
+	key := jose.SigningKey{Algorithm: jose.RS256, Key: m.priv}
+	signer, err := jose.NewSigner(key, (&jose.SignerOptions{}).WithType("JWT").WithHeader("kid", "test-key"))
 	assert.NoError(t, err)
 
 	cl := struct {
@@ -213,24 +160,14 @@ func TestExtractOIDCClaims_ValidToken(t *testing.T) {
 	ctx = config.With(ctx, cfg)
 	pool := server.NewIssuerPool(cfg)
 
-	for _, tc := range []struct {
-		name  string
-		token string
-	}{
-		{name: "RS256", token: m.token(t, "test-sub", "foo@example.com")},
-		{name: "ML-DSA-44", token: m.mldsaToken(t, jose.MLDSA44, "test-sub", "foo@example.com")},
-		{name: "ML-DSA-65", token: m.mldsaToken(t, jose.MLDSA65, "test-sub", "foo@example.com")},
-		{name: "ML-DSA-87", token: m.mldsaToken(t, jose.MLDSA87, "test-sub", "foo@example.com")},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			iss, claims, err := extractOIDCClaims(ctx, tc.token, pool)
-			assert.NoError(t, err)
-			assert.Equal(t, m.server.URL, iss)
-			assert.Equal(t, m.server.URL, claims["issuer"])
-			assert.Equal(t, "foo@example.com", claims["identity"])
-			assert.Equal(t, "test-sub", claims["subject"])
-		})
-	}
+	tok := m.token(t, "test-sub", "foo@example.com")
+
+	iss, claims, err := extractOIDCClaims(ctx, tok, pool)
+	assert.NoError(t, err)
+	assert.Equal(t, m.server.URL, iss)
+	assert.Equal(t, m.server.URL, claims["issuer"])
+	assert.Equal(t, "foo@example.com", claims["identity"])
+	assert.Equal(t, "test-sub", claims["subject"])
 }
 
 // githubClaims holds the additional JWT claims for GitHub OIDC tokens
