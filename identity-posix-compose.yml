@@ -59,8 +59,8 @@ services:
         condition: service_healthy
   fakeoidc:
     build:
-      context: .
-      dockerfile: tests/fakeoidc/Dockerfile
+      context: https://github.com/sigstore/scaffolding.git#main:actions/setup-sigstore-env/fakeoidc
+      dockerfile: Dockerfile
     restart: always
     ports:
       - "8080:8080"
